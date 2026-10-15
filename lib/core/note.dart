@@ -304,6 +304,8 @@ class Note implements File {
       tags: tags,
       fileFormat: fileFormat,
       serializerSettings: noteSerializer.settings.clone(),
+      isEncrypted: isEncrypted,
+      encryptedBody: _encryptedBody,
     );
   }
 
