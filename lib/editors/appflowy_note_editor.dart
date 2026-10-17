@@ -55,16 +55,35 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
   @override
   void initState() {
     super.initState();
-    _note = widget.note;
     _isModified = widget.noteModified;
-    _titleController = TextEditingController(text: _note.title ?? '');
+    _titleController = TextEditingController(text: widget.note.title ?? '');
+    _loadNote(widget.note);
+  }
 
-    _originalMarkdown = _note.body;  // 保存原始 Markdown
-    final document = markdownToDocument(_note.body);
+  /// (Re)initialise the editor state for [note] and (re)wire the listeners.
+  ///
+  /// The transaction listener marks the note as modified, while the selection
+  /// listener keeps the table toolbar in sync. Both must be rebound whenever
+  /// the underlying [EditorState] is replaced (e.g. when switching notes).
+  void _loadNote(Note note) {
+    _note = note;
+    _originalMarkdown = note.body;
+    _titleController.text = note.title ?? '';
+
+    final document = markdownToDocument(note.body);
     _editorState = EditorState(document: document);
-    _initialEditorContent = documentToMarkdown(_editorState.document);  // 保存初始编辑器内容
+    _initialEditorContent = documentToMarkdown(_editorState.document);
 
-    // 监听 transaction 用于标记修改
+    _subscribeToEditor();
+  }
+
+  void _subscribeToEditor() {
+    _transactionSub?.cancel();
+    if (_selectionListener != null) {
+      // Safe even if the listener was never added to the current notifier.
+      _editorState.selectionNotifier.removeListener(_selectionListener!);
+    }
+
     _transactionSub = _editorState.transactionStream.listen((_) {
       if (!_isModified) {
         setState(() {
@@ -74,10 +93,7 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
       }
     });
 
-    // 监听 selection 变化用于切换工具栏
-    _selectionListener = () {
-      _updateTableState();
-    };
+    _selectionListener = () => _updateTableState();
     _editorState.selectionNotifier.addListener(_selectionListener!);
   }
 
@@ -109,52 +125,58 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
       _isModified = widget.noteModified;
     }
     if (oldWidget.note != widget.note) {
-      _note = widget.note;
-      _titleController.text = _note.title ?? '';
-      final document = markdownToDocument(_note.body);
-      _editorState = EditorState(document: document);
+      // Drop listeners bound to the old EditorState before replacing it.
+      _transactionSub?.cancel();
+      if (_selectionListener != null) {
+        _editorState.selectionNotifier.removeListener(_selectionListener!);
+      }
+      _selectionListener = null;
+      _loadNote(widget.note);
     }
   }
 
   /// Check if current selection is inside a table
-  bool _isSelectionInTable() {
-    final sel = _editorState.selection;
-    if (sel == null) return false;
-    Node? current = _editorState.getNodeAtPath(sel.start.path);
-    while (current != null) {
-      if (current.type == TableBlockKeys.type) {
-        return true;
-      }
-      current = current.parent;
-    }
-    return false;
+  bool _isSelectionInTable() => _findTableCellNode() != null;
+
+  /// Walk up from the selection to the surrounding table node.
+  Node? _findTableNode() {
+    final cell = _findTableCellNode();
+    final table = cell?.parent;
+    return table != null && table.type == TableBlockKeys.type ? table : null;
   }
 
-  /// Find table node from current selection
-  Node? _findTableNode() {
+  /// Walk up from the selection to the surrounding table cell node.
+  ///
+  /// The selection path inside a table is `[tableIndex, cellIndex, childIndex]`,
+  /// so the row/column must be read from the cell's attributes instead of being
+  /// derived from the path: children are stored column-major, which means the
+  /// middle index is neither the row nor the column.
+  Node? _findTableCellNode() {
     final sel = _editorState.selection;
     if (sel == null) return null;
-    for (int i = sel.start.path.length - 1; i >= 0; i--) {
-      final path = sel.start.path.sublist(0, i + 1);
-      final node = _editorState.getNodeAtPath(path);
-      if (node != null && node.type == TableBlockKeys.type) {
+    Node? node = _editorState.getNodeAtPath(sel.start.path);
+    while (node != null) {
+      if (node.type == TableCellBlockKeys.type) {
         return node;
       }
+      node = node.parent;
     }
     return null;
   }
 
-  /// Get cell position in table
+  /// Get the (row, column) of the cell the selection is in.
+  ///
+  /// Returns `MapEntry(row, col)`. Reads from the cell's attributes because the
+  /// path cannot be used to derive the position (see [_findTableCellNode]).
   MapEntry<int, int>? _getTableCellPosition() {
-    final sel = _editorState.selection;
-    if (sel == null) return null;
-    if (sel.start.path.length < 3) return null;
-    final colIndex = sel.start.path[sel.start.path.length - 2];
-    final rowIndex = sel.start.path[sel.start.path.length - 1];
-    return MapEntry(rowIndex, colIndex);
+    final cell = _findTableCellNode();
+    if (cell == null) return null;
+    final row = cell.attributes[TableCellBlockKeys.rowPosition] as int?;
+    final col = cell.attributes[TableCellBlockKeys.colPosition] as int?;
+    if (row == null || col == null) return null;
+    return MapEntry(row, col);
   }
 
-  @override
   @override
   Note getNote() {
     final currentContent = documentToMarkdown(_editorState.document);
@@ -531,264 +553,161 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
   }
 
   void _insertTable(int rows, int cols) {
+    final children = _editorState.document.root.children;
     final sel = _editorState.selection;
-    final lastPath = [_editorState.document.root.children.length - 1];
-    final insertPath = sel?.end.path ?? lastPath;
+
+    // Normalise to a top-level path so we never insert *inside* an existing
+    // block (e.g. inside a table cell or a list item).
+    Path insertPath;
+    Node? currentNode;
+    if (sel != null && sel.end.path.isNotEmpty) {
+      final index = sel.end.path.first;
+      currentNode = _editorState.getNodeAtPath([index]);
+      insertPath = [index];
+    } else {
+      insertPath = [children.length];
+    }
+
+    // TableNode.fromList expects the outer list to be columns and the inner list
+    // to be rows (column-major storage).
     final tableData = List.generate(
       cols,
       (_) => List.generate(rows, (_) => ''),
     );
     final tableNode = TableNode.fromList(tableData);
     final transaction = _editorState.transaction;
-    final currentNode = _editorState.getNodeAtPath(insertPath);
+
+    Path tablePath;
     if (currentNode != null &&
         currentNode.delta != null &&
         currentNode.delta!.isEmpty) {
-      transaction.deleteNode(currentNode);
-      transaction.insertNode(insertPath, tableNode.node);
+      // Replace the empty paragraph in place.
+      transaction
+        ..insertNode(insertPath, tableNode.node)
+        ..deleteNode(currentNode);
+      tablePath = insertPath;
     } else {
       transaction.insertNode(insertPath.next, tableNode.node);
+      tablePath = insertPath.next;
     }
+    // [tablePath, 0, 0] -> first cell's text node.
     transaction.afterSelection = Selection.collapsed(
-      Position(path: insertPath + [0, 0], offset: 0),
+      Position(path: tablePath + [0, 0], offset: 0),
     );
     _editorState.apply(transaction);
     debugPrint('Inserted table ${rows}x$cols');
   }
 
-  /// Find cell by (col, row) using linear search on attributes.
-  /// Safe during position shifts where physical indices may not match.
-  Node? _getCellNode(Node tableNode, int col, int row) {
-    for (final c in tableNode.children) {
-      final cCol = c.attributes[TableCellBlockKeys.colPosition] as int? ?? 0;
-      final cRow = c.attributes[TableCellBlockKeys.rowPosition] as int? ?? 0;
-      if (cCol == col && cRow == row) return c;
+  /// AppFlowy stores table cells column-major and requires every (col, row)
+  /// pair to exist exactly once, with `children.length == colsLen * rowsLen`.
+  /// When that invariant is broken the table silently stops rendering, so we
+  /// normalise the cell positions before every operation. If the cell count
+  /// does not match the declared dimensions the table is left untouched to
+  /// avoid losing data.
+  void _normalizeTable(Node tableNode) {
+    final colsLen = tableNode.attributes[TableBlockKeys.colsLen] as int? ?? 0;
+    final rowsLen = tableNode.attributes[TableBlockKeys.rowsLen] as int? ?? 0;
+    if (colsLen <= 0 || rowsLen <= 0) return;
+    final cells = tableNode.children.toList();
+    if (cells.length != colsLen * rowsLen) {
+      debugPrint(
+        'Table ${tableNode.path} is corrupted: ${cells.length} cells, '
+        'expected ${colsLen * rowsLen}',
+      );
+      return;
     }
-    return null;
+    final transaction = _editorState.transaction;
+    for (var col = 0; col < colsLen; col++) {
+      for (var row = 0; row < rowsLen; row++) {
+        final cell = cells[col * rowsLen + row];
+        if (cell.attributes[TableCellBlockKeys.colPosition] != col ||
+            cell.attributes[TableCellBlockKeys.rowPosition] != row) {
+          transaction.updateNode(cell, {
+            TableCellBlockKeys.colPosition: col,
+            TableCellBlockKeys.rowPosition: row,
+          });
+        }
+      }
+    }
+    if (transaction.operations.isNotEmpty) {
+      transaction.afterSelection = transaction.beforeSelection;
+      _editorState.apply(transaction);
+    }
   }
 
   void _tableAddRow() {
     final tableNode = _findTableNode();
     final cellPos = _getTableCellPosition();
     if (tableNode == null || cellPos == null) return;
-
-    final colsLen = tableNode.attributes[TableBlockKeys.colsLen] as int? ?? 0;
-    final rowsLen = tableNode.attributes[TableBlockKeys.rowsLen] as int? ?? 0;
-    final afterRow = cellPos.key;
-    final newRowIndex = afterRow + 1;
-
-    final transaction = _editorState.transaction;
-
-    // Shift: update rowPosition for existing cells with rowPosition > afterRow
-    for (final c in tableNode.children) {
-      final r = c.attributes[TableCellBlockKeys.rowPosition] as int? ?? 0;
-      if (r > afterRow) {
-        transaction.updateNode(c, {TableCellBlockKeys.rowPosition: r + 1});
-      }
-    }
-
-    // Update table rows count
-    transaction.updateNode(tableNode, {TableBlockKeys.rowsLen: rowsLen + 1});
-
-    // Insert new cells for the new row
-    for (var col = 0; col < colsLen; col++) {
-      final cellIndex = newRowIndex * colsLen + col;
-      transaction.insertNode(
-        [...tableNode.path, cellIndex],
-        tableCellNode('', newRowIndex, col),
-      );
-    }
-
-    _editorState.apply(transaction);
-    debugPrint('Added row at index $newRowIndex');
+    _normalizeTable(tableNode);
+    // Insert a new row *below* the current one.
+    TableActions.add(
+      tableNode,
+      cellPos.key + 1,
+      _editorState,
+      TableDirection.row,
+    );
   }
 
   void _tableAddRowAbove() {
     final tableNode = _findTableNode();
     final cellPos = _getTableCellPosition();
     if (tableNode == null || cellPos == null) return;
-
-    final colsLen = tableNode.attributes[TableBlockKeys.colsLen] as int? ?? 0;
-    final rowsLen = tableNode.attributes[TableBlockKeys.rowsLen] as int? ?? 0;
-    final currentRow = cellPos.key;
-    final newRowIndex = currentRow;
-
-    final transaction = _editorState.transaction;
-
-    // Shift: update rowPosition for existing cells with rowPosition >= currentRow
-    for (final c in tableNode.children) {
-      final r = c.attributes[TableCellBlockKeys.rowPosition] as int? ?? 0;
-      if (r >= currentRow) {
-        transaction.updateNode(c, {TableCellBlockKeys.rowPosition: r + 1});
-      }
-    }
-
-    // Update table rows count
-    transaction.updateNode(tableNode, {TableBlockKeys.rowsLen: rowsLen + 1});
-
-    // Insert new cells at the position of the new row
-    for (var col = 0; col < colsLen; col++) {
-      final cellIndex = newRowIndex * colsLen + col;
-      transaction.insertNode(
-        [...tableNode.path, cellIndex],
-        tableCellNode('', newRowIndex, col),
-      );
-    }
-
-    _editorState.apply(transaction);
-    debugPrint('Added row above at index $newRowIndex');
+    _normalizeTable(tableNode);
+    // Insert a new row *above* the current one.
+    TableActions.add(tableNode, cellPos.key, _editorState, TableDirection.row);
   }
 
   void _tableAddColumn() {
     final tableNode = _findTableNode();
     final cellPos = _getTableCellPosition();
     if (tableNode == null || cellPos == null) return;
-
-    final colsLen = tableNode.attributes[TableBlockKeys.colsLen] as int? ?? 0;
-    final rowsLen = tableNode.attributes[TableBlockKeys.rowsLen] as int? ?? 0;
-    final afterCol = cellPos.value;
-    final newColIndex = afterCol + 1;
-
-    final transaction = _editorState.transaction;
-
-    // Shift: update colPosition for existing cells with colPosition > afterCol
-    for (final c in tableNode.children) {
-      final col = c.attributes[TableCellBlockKeys.colPosition] as int? ?? 0;
-      if (col > afterCol) {
-        transaction.updateNode(c, {TableCellBlockKeys.colPosition: col + 1});
-      }
-    }
-
-    // Update table cols count
-    transaction.updateNode(tableNode, {TableBlockKeys.colsLen: colsLen + 1});
-
-    // Insert new cells for the new column
-    for (var row = 0; row < rowsLen; row++) {
-      final cellIndex = row * colsLen + newColIndex;
-      transaction.insertNode(
-        [...tableNode.path, cellIndex],
-        tableCellNode('', row, newColIndex),
-      );
-    }
-
-    _editorState.apply(transaction);
-    debugPrint('Added column at index $newColIndex');
+    _normalizeTable(tableNode);
+    // Insert a new column to the *right* of the current one.
+    TableActions.add(
+      tableNode,
+      cellPos.value + 1,
+      _editorState,
+      TableDirection.col,
+    );
   }
 
   void _tableDeleteRow() {
     final tableNode = _findTableNode();
     final cellPos = _getTableCellPosition();
     if (tableNode == null || cellPos == null) return;
-
+    _normalizeTable(tableNode);
     final rowsLen = tableNode.attributes[TableBlockKeys.rowsLen] as int? ?? 0;
-    if (rowsLen <= 1) return;
-    final rowToDelete = cellPos.key;
-
-    final transaction = _editorState.transaction;
-
-    // Delete cells in the row
-    for (final c in tableNode.children.toList()) {
-      final r = c.attributes[TableCellBlockKeys.rowPosition] as int? ?? 0;
-      if (r == rowToDelete) {
-        transaction.deleteNode(c);
-      }
-    }
-
-    // Shift: cells with rowPosition > rowToDelete get -1
-    for (final c in tableNode.children.toList()) {
-      final r = c.attributes[TableCellBlockKeys.rowPosition] as int? ?? 0;
-      if (r > rowToDelete) {
-        transaction.updateNode(c, {TableCellBlockKeys.rowPosition: r - 1});
-      }
-    }
-
-    // Update table rows count
-    transaction.updateNode(tableNode, {TableBlockKeys.rowsLen: rowsLen - 1});
-
-    _editorState.apply(transaction);
-    debugPrint('Deleted row at index $rowToDelete');
+    if (rowsLen <= 1) return; // keep at least one row
+    TableActions.delete(tableNode, cellPos.key, _editorState, TableDirection.row);
   }
 
   void _tableDeleteColumn() {
     final tableNode = _findTableNode();
     final cellPos = _getTableCellPosition();
     if (tableNode == null || cellPos == null) return;
-
+    _normalizeTable(tableNode);
     final colsLen = tableNode.attributes[TableBlockKeys.colsLen] as int? ?? 0;
-    if (colsLen <= 1) return;
-    final colToDelete = cellPos.value;
-
-    final transaction = _editorState.transaction;
-
-    // Delete cells in the column
-    for (final c in tableNode.children.toList()) {
-      final col = c.attributes[TableCellBlockKeys.colPosition] as int? ?? 0;
-      if (col == colToDelete) {
-        transaction.deleteNode(c);
-      }
-    }
-
-    // Shift: cells with colPosition > colToDelete get -1
-    for (final c in tableNode.children.toList()) {
-      final col = c.attributes[TableCellBlockKeys.colPosition] as int? ?? 0;
-      if (col > colToDelete) {
-        transaction.updateNode(c, {TableCellBlockKeys.colPosition: col - 1});
-      }
-    }
-
-    // Update table cols count
-    transaction.updateNode(tableNode, {TableBlockKeys.colsLen: colsLen - 1});
-
-    _editorState.apply(transaction);
-    debugPrint('Deleted column at index $colToDelete');
+    if (colsLen <= 1) return; // keep at least one column
+    TableActions.delete(
+      tableNode,
+      cellPos.value,
+      _editorState,
+      TableDirection.col,
+    );
   }
 
   void _tableDuplicateRow() {
     final tableNode = _findTableNode();
     final cellPos = _getTableCellPosition();
     if (tableNode == null || cellPos == null) return;
-
-    final colsLen = tableNode.attributes[TableBlockKeys.colsLen] as int? ?? 0;
-    final rowsLen = tableNode.attributes[TableBlockKeys.rowsLen] as int? ?? 0;
-    final rowToCopy = cellPos.key;
-    final newRowIndex = rowToCopy + 1;
-
-    final transaction = _editorState.transaction;
-
-    // Shift: update rowPosition for existing cells with rowPosition > rowToCopy
-    for (final c in tableNode.children) {
-      final r = c.attributes[TableCellBlockKeys.rowPosition] as int? ?? 0;
-      if (r > rowToCopy) {
-        transaction.updateNode(c, {TableCellBlockKeys.rowPosition: r + 1});
-      }
-    }
-
-    // Update table rows count
-    transaction.updateNode(tableNode, {TableBlockKeys.rowsLen: rowsLen + 1});
-
-    // Copy each cell in the row
-    for (var col = 0; col < colsLen; col++) {
-      final cellIndex = newRowIndex * colsLen + col;
-      final sourceCell = _getCellNode(tableNode, col, rowToCopy);
-      if (sourceCell != null) {
-        final newCell = sourceCell.copyWith(
-          attributes: {
-            ...sourceCell.attributes,
-            TableCellBlockKeys.rowPosition: newRowIndex,
-            TableCellBlockKeys.colPosition: col,
-          },
-        );
-        transaction.insertNode([...tableNode.path, cellIndex], newCell);
-      } else {
-        transaction.insertNode(
-          [...tableNode.path, cellIndex],
-          tableCellNode('', newRowIndex, col),
-        );
-      }
-    }
-
-    _editorState.apply(transaction);
-    debugPrint('Duplicated row at index $newRowIndex');
+    _normalizeTable(tableNode);
+    TableActions.duplicate(
+      tableNode,
+      cellPos.key,
+      _editorState,
+      TableDirection.row,
+    );
   }
 }
 
