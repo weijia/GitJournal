@@ -27,6 +27,9 @@ jobs:
           ACCESS_TOKEN_GITHUB: ${{ secrets.ACCESS_TOKEN_GITHUB }}
 
   poeditor:
+    # Translation uploads need the upstream git-crypt key, which forks do not
+    # have. Only run this on the canonical repository.
+    if: github.repository == 'GitJournal/GitJournal'
     runs-on: ubuntu-latest
     steps:
       - name: checkout
