@@ -127,7 +127,6 @@ class AppRouter {
     Func0<void> callbackIfUsedShared,
   ) {
     switch (route) {
-      case '/':
       case HomeScreen.routePath:
         return HomeScreen();
       case FolderListingScreen.routePath:
