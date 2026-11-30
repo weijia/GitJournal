@@ -601,9 +601,15 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
   /// AppFlowy stores table cells column-major and requires every (col, row)
   /// pair to exist exactly once, with `children.length == colsLen * rowsLen`.
   /// When that invariant is broken the table silently stops rendering, so we
-  /// normalise the cell positions before every operation. If the cell count
-  /// does not match the declared dimensions the table is left untouched to
-  /// avoid losing data.
+  /// repair the cell positions before every operation. If the cell count does
+  /// not match the declared dimensions the table is left untouched to avoid
+  /// losing data.
+  ///
+  /// The positions are attribute driven, so the physical order of the cells is
+  /// irrelevant. Older versions inserted cells row-major, therefore rewriting
+  /// the attributes from the physical index would silently scramble those
+  /// tables and a row deletion would hit a different row. Only repair the
+  /// attributes when they are missing, out of range or duplicated.
   void _normalizeTable(Node tableNode) {
     final colsLen = tableNode.attributes[TableBlockKeys.colsLen] as int? ?? 0;
     final rowsLen = tableNode.attributes[TableBlockKeys.rowsLen] as int? ?? 0;
@@ -616,6 +622,17 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
       );
       return;
     }
+
+    final seen = <int>{};
+    for (final cell in cells) {
+      final col = cell.attributes[TableCellBlockKeys.colPosition] as int?;
+      final row = cell.attributes[TableCellBlockKeys.rowPosition] as int?;
+      if (col == null || row == null) break;
+      if (col < 0 || col >= colsLen || row < 0 || row >= rowsLen) break;
+      if (!seen.add(col * rowsLen + row)) break;
+    }
+    if (seen.length == cells.length) return;
+
     final transaction = _editorState.transaction;
     for (var col = 0; col < colsLen; col++) {
       for (var row = 0; row < rowsLen; row++) {
@@ -637,9 +654,10 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
 
   void _tableAddRow() {
     final tableNode = _findTableNode();
-    final cellPos = _getTableCellPosition();
-    if (tableNode == null || cellPos == null) return;
+    if (tableNode == null) return;
     _normalizeTable(tableNode);
+    final cellPos = _getTableCellPosition();
+    if (cellPos == null) return;
     // Insert a new row *below* the current one.
     TableActions.add(
       tableNode,
@@ -651,18 +669,20 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
 
   void _tableAddRowAbove() {
     final tableNode = _findTableNode();
-    final cellPos = _getTableCellPosition();
-    if (tableNode == null || cellPos == null) return;
+    if (tableNode == null) return;
     _normalizeTable(tableNode);
+    final cellPos = _getTableCellPosition();
+    if (cellPos == null) return;
     // Insert a new row *above* the current one.
     TableActions.add(tableNode, cellPos.key, _editorState, TableDirection.row);
   }
 
   void _tableAddColumn() {
     final tableNode = _findTableNode();
-    final cellPos = _getTableCellPosition();
-    if (tableNode == null || cellPos == null) return;
+    if (tableNode == null) return;
     _normalizeTable(tableNode);
+    final cellPos = _getTableCellPosition();
+    if (cellPos == null) return;
     // Insert a new column to the *right* of the current one.
     TableActions.add(
       tableNode,
@@ -674,19 +694,26 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
 
   void _tableDeleteRow() {
     final tableNode = _findTableNode();
-    final cellPos = _getTableCellPosition();
-    if (tableNode == null || cellPos == null) return;
+    if (tableNode == null) return;
     _normalizeTable(tableNode);
+    final cellPos = _getTableCellPosition();
+    if (cellPos == null) return;
     final rowsLen = tableNode.attributes[TableBlockKeys.rowsLen] as int? ?? 0;
     if (rowsLen <= 1) return; // keep at least one row
-    TableActions.delete(tableNode, cellPos.key, _editorState, TableDirection.row);
+    TableActions.delete(
+      tableNode,
+      cellPos.key,
+      _editorState,
+      TableDirection.row,
+    );
   }
 
   void _tableDeleteColumn() {
     final tableNode = _findTableNode();
-    final cellPos = _getTableCellPosition();
-    if (tableNode == null || cellPos == null) return;
+    if (tableNode == null) return;
     _normalizeTable(tableNode);
+    final cellPos = _getTableCellPosition();
+    if (cellPos == null) return;
     final colsLen = tableNode.attributes[TableBlockKeys.colsLen] as int? ?? 0;
     if (colsLen <= 1) return; // keep at least one column
     TableActions.delete(
@@ -699,9 +726,10 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
 
   void _tableDuplicateRow() {
     final tableNode = _findTableNode();
-    final cellPos = _getTableCellPosition();
-    if (tableNode == null || cellPos == null) return;
+    if (tableNode == null) return;
     _normalizeTable(tableNode);
+    final cellPos = _getTableCellPosition();
+    if (cellPos == null) return;
     TableActions.duplicate(
       tableNode,
       cellPos.key,

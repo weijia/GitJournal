@@ -9,10 +9,17 @@ import 'package:flutter/services.dart';
 import 'package:gitjournal/utils/debug_nav_observer.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+// Set to `true` to show the debug panel again.
+bool _debugPanelVisible = false;
+
 /// A floating, draggable debug overlay that shows recent navigation events.
 ///
 /// Only meant to be shown in debug builds (the caller in app.dart guards it
 /// with kDebugMode).
+///
+/// The wrapper itself must stay in the widget tree even while the panel is
+/// hidden: its post-frame rebuild is required by the widget deep-link flow
+/// (see the note in [_DebugOverlayState.initState]).
 ///
 /// Features:
 ///  - Drag the panel anywhere on screen to avoid blocking UI controls.
@@ -124,6 +131,12 @@ class _DebugOverlayState extends State<DebugOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    // Temporarily hidden. The wrapper is intentionally kept in the tree so
+    // its post-frame rebuild (see initState) still runs.
+    if (!_debugPanelVisible) {
+      return widget.child;
+    }
+
     final screen = MediaQuery.of(context).size;
     final size = _currentSize;
 
