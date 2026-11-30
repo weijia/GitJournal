@@ -460,7 +460,7 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
     final theme = Theme.of(context);
     final iconColor = theme.iconTheme.color ?? theme.colorScheme.onSurface;
 
-    var iconWidget = Icon(icon, size: 22, color: iconColor);
+    Widget iconWidget = Icon(icon, size: 22, color: iconColor);
     if (badge != null) {
       iconWidget = SizedBox(
         width: 26,
