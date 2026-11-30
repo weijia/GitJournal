@@ -4,14 +4,23 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:dart_git/dart_git.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:gitjournal/l10n.dart';
 import 'package:gitjournal/logger/logger.dart';
 import 'package:gitjournal/repository_manager.dart';
 import 'package:gitjournal/screens/home_screen.dart';
+import 'package:gitjournal/settings/repo_settings_file.dart';
 import 'package:gitjournal/widgets/home_widget_service.dart';
+import 'package:path/path.dart' as p;
+import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
+import 'package:universal_io/io.dart' show File, Platform;
 
 class SettingsReposScreen extends StatefulWidget {
   static const routePath = '/settings/repos';
@@ -38,9 +47,45 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
         ),
         actions: [
           IconButton(
+            icon: const Icon(Icons.folder_open),
+            tooltip: 'Open existing repository',
+            onPressed: () => _openExistingRepo(),
+          ),
+          IconButton(
             icon: const Icon(Icons.add),
             tooltip: context.loc.settingsReposAddRepo,
             onPressed: () => _addRepo(context),
+          ),
+          PopupMenuButton<String>(
+            onSelected: (value) {
+              if (value == 'export') {
+                _exportSettings();
+              } else if (value == 'import') {
+                _importSettings();
+              }
+            },
+            itemBuilder: (context) => [
+              const PopupMenuItem(
+                value: 'export',
+                child: Row(
+                  children: [
+                    Icon(Icons.upload_file, size: 20),
+                    SizedBox(width: 8),
+                    Text('Export settings'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'import',
+                child: Row(
+                  children: [
+                    Icon(Icons.download, size: 20),
+                    SizedBox(width: 8),
+                    Text('Import settings'),
+                  ],
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -60,6 +105,167 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
           );
         },
       ),
+    );
+  }
+
+  Future<void> _openExistingRepo() async {
+    if (Platform.isAndroid) {
+      // Best effort - older Android versions need this to read the SD card.
+      await Permission.storage.request();
+    }
+
+    var dir = await FilePicker.platform.getDirectoryPath();
+    if (dir == null || dir.isEmpty) return;
+    if (!mounted) return;
+
+    dir = p.normalize(dir);
+    if (!GitRepository.isValidRepo(dir)) {
+      Log.e("Selected directory is not a git repo: $dir");
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('The selected folder is not a Git repository'),
+        ),
+      );
+      return;
+    }
+
+    try {
+      var repoManager = context.read<RepositoryManager>();
+      await repoManager.openExistingRepo(
+        storageLocation: p.dirname(dir),
+        folderName: p.basename(dir),
+      );
+      if (!mounted) return;
+      Navigator.of(context).pushNamedAndRemoveUntil(
+        HomeScreen.routePath,
+        (r) => r.isFirst,
+      );
+    } catch (e) {
+      Log.e("Failed to open existing repo", ex: e);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Failed to open the selected repository'),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _exportSettings() async {
+    final repoManager = context.read<RepositoryManager>();
+    final json =
+        RepoSettingsFile.encode(repoManager.pref, repoManager.currentId);
+
+    try {
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'Export GitJournal settings',
+        fileName: 'gitjournal-settings.json',
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+        bytes: Uint8List.fromList(utf8.encode(json)),
+      );
+      if (path == null) return;
+
+      // file_picker writes the bytes itself on mobile, on desktop it only
+      // returns the chosen path.
+      if (!Platform.isAndroid && !Platform.isIOS) {
+        await File(path).writeAsString(json, flush: true);
+      }
+
+      if (!mounted) return;
+      _showSnackBar('Settings exported');
+    } catch (e) {
+      Log.e('Failed to export settings', ex: e);
+      if (mounted) _showSnackBar('Failed to export settings');
+    }
+  }
+
+  Future<void> _importSettings() async {
+    final result = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Import GitJournal settings',
+      type: FileType.custom,
+      allowedExtensions: ['json'],
+      withData: true,
+    );
+    if (result == null || result.files.isEmpty) return;
+    if (!mounted) return;
+
+    final picked = result.files.single;
+    String? json;
+    try {
+      if (picked.bytes != null) {
+        json = utf8.decode(picked.bytes!);
+      } else if (picked.path != null) {
+        json = await File(picked.path!).readAsString();
+      }
+    } catch (e) {
+      Log.e('Failed to read settings file', ex: e);
+      if (mounted) _showSnackBar('Failed to read the selected file');
+      return;
+    }
+    if (json == null) return;
+    if (!mounted) return;
+
+    final settings = RepoSettingsFile.settingsFromJson(json);
+    if (settings == null) {
+      _showSnackBar('The selected file is not a GitJournal settings export');
+      return;
+    }
+
+    final overwrite = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Import settings'),
+        content: Text(
+          '${settings.length} settings found.\n\n'
+          'Merge only adds values that are missing. '
+          'Overwrite replaces the values present in the file.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(
+              MaterialLocalizations.of(context).cancelButtonLabel,
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Merge'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Overwrite'),
+          ),
+        ],
+      ),
+    );
+    if (overwrite == null) return;
+    if (!mounted) return;
+
+    final repoManager = context.read<RepositoryManager>();
+    final applied = await RepoSettingsFile.applySettings(
+      repoManager.pref,
+      repoManager.currentId,
+      settings,
+      overwrite: overwrite,
+    );
+    if (!mounted) return;
+
+    if (!applied) {
+      _showSnackBar('Nothing to import');
+      return;
+    }
+
+    // Rebuild the active repo so every config object picks up the new values.
+    await repoManager.buildActiveRepository(syncOnBoot: false);
+    if (!mounted) return;
+    _showSnackBar('Settings imported');
+  }
+
+  void _showSnackBar(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
     );
   }
 

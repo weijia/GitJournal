@@ -107,6 +107,50 @@ class RepositoryManager with ChangeNotifier {
     await pref.setStringList("gitRepos", repoIds);
   }
 
+  /// Opens a repository that already exists on disk instead of creating a new
+  /// one. Useful after a reinstall when the repo (and its
+  /// `.gitjournal/settings.json`) still lives on an SD card.
+  Future<String> openExistingRepo({
+    required String storageLocation,
+    required String folderName,
+  }) async {
+    final targetPath = p.normalize(p.join(storageLocation, folderName));
+
+    // If this folder is already configured, just switch to it.
+    for (final existingId in repoIds) {
+      final existing = StorageConfig(existingId, pref);
+      existing.load();
+      final existingPath =
+          p.normalize(await existing.buildRepoPath(gitBaseDir));
+      if (existingPath == targetPath) {
+        await setCurrentRepo(existingId);
+        return existingId;
+      }
+    }
+
+    int i = repoIds.length;
+    while (repoIds.contains(i.toString())) {
+      i++;
+    }
+    final id = i.toString();
+
+    // Persist the location before loading: GitJournalRepo.load() reads it
+    // from the preferences when building the repo path.
+    final storageConfig = StorageConfig(id, pref);
+    storageConfig
+      ..folderName = folderName
+      ..storeInternally = false
+      ..storageLocation = storageLocation;
+    await storageConfig.save();
+
+    repoIds.add(id);
+    currentId = id;
+    await _save();
+
+    await buildActiveRepository();
+    return id;
+  }
+
   void _load() {
     currentId = pref.getString("activeRepo") ?? DEFAULT_ID;
     repoIds = pref.getStringList("gitRepos") ?? [DEFAULT_ID];

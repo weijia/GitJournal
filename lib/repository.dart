@@ -29,6 +29,7 @@ import 'package:gitjournal/error_reporting.dart';
 import 'package:gitjournal/logger/logger.dart';
 import 'package:gitjournal/repository_manager.dart';
 import 'package:gitjournal/settings/git_config.dart';
+import 'package:gitjournal/settings/repo_settings_file.dart';
 import 'package:gitjournal/settings/settings.dart';
 import 'package:gitjournal/settings/settings_migrations.dart';
 import 'package:gitjournal/settings/storage_config.dart';
@@ -67,6 +68,9 @@ class GitJournalRepo with ChangeNotifier {
   late final GitNoteRepository _gitRepo;
   late final NotesCache _notesCache;
   late final NotesFolderFS rootFolder;
+
+  late final VoidCallback _repoSettingsListener = _scheduleRepoSettingsSave;
+  Timer? _repoSettingsSaveTimer;
 
   //
   // Mutable stuff
@@ -119,6 +123,37 @@ class GitJournalRepo with ChangeNotifier {
     var settings = Settings(id, pref);
     settings.load();
 
+    var repoPath = await storageConfig.buildRepoPath(gitBaseDir);
+    Log.i("Loading Repo at path $repoPath");
+
+    var repoDir = io.Directory(repoPath);
+
+    if (!repoDir.existsSync()) {
+      Log.i("Calling GitInit for ${storageConfig.folderName} at: $repoPath");
+      GitRepository.init(repoPath, defaultBranch: DEFAULT_BRANCH);
+
+      storageConfig.save();
+    }
+
+    var valid = GitRepository.isValidRepo(repoPath);
+    if (!valid) {
+      // What happened that the directory still exists but the .git folder
+      // has disappeared?
+      // FIXME: What if the '.config' file is not accessible?
+      // -> https://sentry.io/share/issue/bafc5c417bdb4fd196cead1d28432f12/
+      throw Exception('Folder is no longer a valid Git Repo');
+    }
+
+    // Restore the settings kept inside the repository (e.g. after a
+    // reinstall) before logging or using them.
+    if (await RepoSettingsFile.restore(pref, repoPath, id)) {
+      Log.i("Restored settings from ${RepoSettingsFile.dirName}");
+      storageConfig.load();
+      folderConfig.load();
+      gitConfig.load();
+      settings.load();
+    }
+
     Sentry.configureScope((scope) {
       scope.setContexts('StorageConfig', storageConfig.toLoggableMap());
       scope.setContexts('FolderConfig', folderConfig.toLoggableMap());
@@ -142,27 +177,6 @@ class GitJournalRepo with ChangeNotifier {
       Event.Settings,
       parameters: settings.toLoggableMap()..addAll({'id': id}),
     );
-
-    var repoPath = await storageConfig.buildRepoPath(gitBaseDir);
-    Log.i("Loading Repo at path $repoPath");
-
-    var repoDir = io.Directory(repoPath);
-
-    if (!repoDir.existsSync()) {
-      Log.i("Calling GitInit for ${storageConfig.folderName} at: $repoPath");
-      GitRepository.init(repoPath, defaultBranch: DEFAULT_BRANCH);
-
-      storageConfig.save();
-    }
-
-    var valid = GitRepository.isValidRepo(repoPath);
-    if (!valid) {
-      // What happened that the directory still exists but the .git folder
-      // has disappeared?
-      // FIXME: What if the '.config' file is not accessible?
-      // -> https://sentry.io/share/issue/bafc5c417bdb4fd196cead1d28432f12/
-      throw Exception('Folder is no longer a valid Git Repo');
-    }
 
     var repo = await GitAsyncRepository.load(repoPath);
     var remoteConfigured = repo.config.remotes.isNotEmpty;
@@ -243,8 +257,39 @@ class GitJournalRepo with ChangeNotifier {
 
     fileStorageCacheReady = headHash == fileStorageCache.lastProcessedHead;
 
+    // Keep a copy of the settings inside the repo, so they can be restored
+    // after a reinstall. Debounced because saving settings fires often.
+    settings.addListener(_repoSettingsListener);
+    folderConfig.addListener(_repoSettingsListener);
+    gitConfig.addListener(_repoSettingsListener);
+    storageConfig.addListener(_repoSettingsListener);
+    _scheduleRepoSettingsSave();
+
     if (loadFromCache) _loadFromCache();
     if (syncOnBoot) _syncNotes();
+  }
+
+  void _scheduleRepoSettingsSave() {
+    _repoSettingsSaveTimer?.cancel();
+    _repoSettingsSaveTimer = Timer(const Duration(seconds: 1), () async {
+      try {
+        // The repo may have been deleted in the meantime.
+        if (!await io.Directory(repoPath).exists()) return;
+        await RepoSettingsFile.save(repoManager.pref, repoPath, id);
+      } catch (ex, st) {
+        Log.e('Failed to save repo settings', ex: ex, stacktrace: st);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _repoSettingsSaveTimer?.cancel();
+    settings.removeListener(_repoSettingsListener);
+    folderConfig.removeListener(_repoSettingsListener);
+    gitConfig.removeListener(_repoSettingsListener);
+    storageConfig.removeListener(_repoSettingsListener);
+    super.dispose();
   }
 
   Future<void> _loadFromCache() async {
