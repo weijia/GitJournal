@@ -400,29 +400,41 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
 
   List<Widget> _buildTableToolbar(ColorScheme colorScheme) {
     return [
-      _buildToolbarButton(
-        icon: Icons.table_chart,
+      _buildTableToolbarButton(
+        icon: Icons.table_rows,
+        badge: Icons.add,
+        badgeAlignment: Alignment.bottomRight,
         tooltip: 'Table: Add Row Below',
         onPressed: _tableAddRow,
       ),
-      _buildToolbarButton(
-        icon: Icons.table_chart_outlined,
+      _buildTableToolbarButton(
+        icon: Icons.table_rows,
+        badge: Icons.add,
+        badgeAlignment: Alignment.topRight,
         tooltip: 'Table: Add Row Above',
         onPressed: _tableAddRowAbove,
       ),
-      _buildToolbarButton(
+      _buildTableToolbarButton(
         icon: Icons.view_column,
+        badge: Icons.add,
+        badgeAlignment: Alignment.centerRight,
         tooltip: 'Table: Add Column Right',
         onPressed: _tableAddColumn,
       ),
       _buildDivider(colorScheme),
-      _buildToolbarButton(
-        icon: Icons.delete_outline,
+      _buildTableToolbarButton(
+        icon: Icons.table_rows,
+        badge: Icons.remove,
+        badgeAlignment: Alignment.bottomRight,
+        badgeColor: colorScheme.error,
         tooltip: 'Table: Delete Row',
         onPressed: _tableDeleteRow,
       ),
-      _buildToolbarButton(
-        icon: Icons.delete_sweep,
+      _buildTableToolbarButton(
+        icon: Icons.view_column,
+        badge: Icons.remove,
+        badgeAlignment: Alignment.centerRight,
+        badgeColor: colorScheme.error,
         tooltip: 'Table: Delete Column',
         onPressed: _tableDeleteColumn,
       ),
@@ -433,6 +445,57 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
         onPressed: _tableDuplicateRow,
       ),
     ];
+  }
+
+  /// Builds a toolbar button whose small +/- badge shows whether a row or a
+  /// column is affected, and where it is inserted.
+  Widget _buildTableToolbarButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+    IconData? badge,
+    Alignment badgeAlignment = Alignment.bottomRight,
+    Color? badgeColor,
+  }) {
+    final theme = Theme.of(context);
+    final iconColor = theme.iconTheme.color ?? theme.colorScheme.onSurface;
+
+    var iconWidget = Icon(icon, size: 22, color: iconColor);
+    if (badge != null) {
+      iconWidget = SizedBox(
+        width: 26,
+        height: 26,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Center(child: Icon(icon, size: 22, color: iconColor)),
+            Align(
+              alignment: badgeAlignment,
+              child: Container(
+                padding: const EdgeInsets.all(1),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surfaceContainerLow,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  badge,
+                  size: 12,
+                  color: badgeColor ?? iconColor,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return IconButton(
+      icon: iconWidget,
+      tooltip: tooltip,
+      onPressed: onPressed,
+      padding: const EdgeInsets.all(6),
+      constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+    );
   }
 
   Widget _buildToolbarButton({
