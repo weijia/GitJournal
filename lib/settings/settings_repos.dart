@@ -16,11 +16,12 @@ import 'package:gitjournal/logger/logger.dart';
 import 'package:gitjournal/repository_manager.dart';
 import 'package:gitjournal/screens/home_screen.dart';
 import 'package:gitjournal/settings/repo_settings_file.dart';
+import 'package:gitjournal/settings/settings_backup.dart';
 import 'package:gitjournal/widgets/home_widget_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
-import 'package:universal_io/io.dart' show File, Platform;
+import 'package:universal_io/io.dart' show Directory, File, Platform;
 
 class SettingsReposScreen extends StatefulWidget {
   static const routePath = '/settings/repos';
@@ -71,7 +72,7 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
                   children: [
                     Icon(Icons.upload_file, size: 20),
                     SizedBox(width: 8),
-                    Text('Export settings'),
+                    Text('Export backup'),
                   ],
                 ),
               ),
@@ -81,7 +82,7 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
                   children: [
                     Icon(Icons.download, size: 20),
                     SizedBox(width: 8),
-                    Text('Import settings'),
+                    Text('Import backup'),
                   ],
                 ),
               ),
@@ -154,13 +155,12 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
 
   Future<void> _exportSettings() async {
     final repoManager = context.read<RepositoryManager>();
-    final json =
-        RepoSettingsFile.encode(repoManager.pref, repoManager.currentId);
 
     try {
+      final json = await SettingsBackup.encode(repoManager);
       final path = await FilePicker.platform.saveFile(
-        dialogTitle: 'Export GitJournal settings',
-        fileName: 'gitjournal-settings.json',
+        dialogTitle: 'Export GitJournal backup',
+        fileName: 'gitjournal-backup.json',
         type: FileType.custom,
         allowedExtensions: ['json'],
         bytes: Uint8List.fromList(utf8.encode(json)),
@@ -174,7 +174,7 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
       }
 
       if (!mounted) return;
-      _showSnackBar('Settings exported');
+      _showSnackBar('Backup exported');
     } catch (e) {
       Log.e('Failed to export settings', ex: e);
       if (mounted) _showSnackBar('Failed to export settings');
@@ -183,7 +183,7 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
 
   Future<void> _importSettings() async {
     final result = await FilePicker.platform.pickFiles(
-      dialogTitle: 'Import GitJournal settings',
+      dialogTitle: 'Import GitJournal backup',
       type: FileType.custom,
       allowedExtensions: ['json'],
       withData: true,
@@ -207,21 +207,25 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
     if (json == null) return;
     if (!mounted) return;
 
-    final settings = RepoSettingsFile.settingsFromJson(json);
-    if (settings == null) {
+    final backup = SettingsBackup.parse(json);
+    if (backup == null) {
       _showSnackBar('The selected file is not a GitJournal settings export');
       return;
     }
 
+    final dialogText = backup.isLegacy
+        ? '${backup.legacySettings!.length} settings found.\n\n'
+            'Merge only adds values that are missing. '
+            'Overwrite replaces the values present in the file.'
+        : '${backup.repositories.length} repositories found.\n\n'
+            'Repositories whose folder still exists will be mounted. '
+            'Merge only adds missing settings, Overwrite replaces them.';
+
     final overwrite = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Import settings'),
-        content: Text(
-          '${settings.length} settings found.\n\n'
-          'Merge only adds values that are missing. '
-          'Overwrite replaces the values present in the file.',
-        ),
+        title: const Text('Import backup'),
+        content: Text(dialogText),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
@@ -244,23 +248,82 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
     if (!mounted) return;
 
     final repoManager = context.read<RepositoryManager>();
-    final applied = await RepoSettingsFile.applySettings(
-      repoManager.pref,
-      repoManager.currentId,
-      settings,
-      overwrite: overwrite,
-    );
-    if (!mounted) return;
+    var applied = false;
+    var restoredRepos = 0;
+    var skippedRepos = 0;
 
-    if (!applied) {
-      _showSnackBar('Nothing to import');
-      return;
+    final mountedPaths = <String, String>{};
+    final current = repoManager.currentRepo;
+    if (current != null && current.repoPath.isNotEmpty) {
+      mountedPaths[p.normalize(current.repoPath)] = repoManager.currentId;
     }
 
-    // Rebuild the active repo so every config object picks up the new values.
-    await repoManager.buildActiveRepository(syncOnBoot: false);
+    if (backup.legacySettings != null) {
+      applied = await RepoSettingsFile.applySettings(
+        repoManager.pref,
+        repoManager.currentId,
+        backup.legacySettings!,
+        overwrite: overwrite,
+      );
+    }
+
+    for (final entry in backup.repositories) {
+      if (entry.path.isEmpty) {
+        skippedRepos++;
+        continue;
+      }
+
+      final path = p.normalize(entry.path);
+      var id = mountedPaths[path];
+      if (id == null) {
+        final exists = await Directory(path).exists();
+        if (!exists || !GitRepository.isValidRepo(path)) {
+          skippedRepos++;
+          continue;
+        }
+
+        id = await repoManager.openExistingRepo(
+          storageLocation: p.dirname(path),
+          folderName: p.basename(path),
+          syncOnBoot: false,
+        );
+        mountedPaths[path] = id;
+        restoredRepos++;
+      }
+
+      final entryApplied = await RepoSettingsFile.applySettings(
+        repoManager.pref,
+        id,
+        entry.settings,
+        overwrite: overwrite,
+      );
+      applied = applied || entryApplied;
+    }
     if (!mounted) return;
-    _showSnackBar('Settings imported');
+
+    final activePath = backup.activeRepositoryPath;
+    final activeId =
+        activePath == null ? null : mountedPaths[p.normalize(activePath)];
+    if (activeId != null && activeId != repoManager.currentId) {
+      await repoManager.setCurrentRepo(activeId);
+    } else {
+      await repoManager.buildActiveRepository(syncOnBoot: false);
+    }
+    if (!mounted) return;
+
+    if (restoredRepos == 0) {
+      if (applied) {
+        _showSnackBar('Settings imported');
+      } else if (skippedRepos > 0) {
+        _showSnackBar('No repository could be restored on this device');
+      } else {
+        _showSnackBar('Nothing to import');
+      }
+    } else {
+      var message = 'Restored $restoredRepos repositories';
+      if (skippedRepos > 0) message += ', skipped $skippedRepos';
+      _showSnackBar(message);
+    }
   }
 
   void _showSnackBar(String message) {

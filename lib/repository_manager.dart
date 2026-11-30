@@ -113,6 +113,7 @@ class RepositoryManager with ChangeNotifier {
   Future<String> openExistingRepo({
     required String storageLocation,
     required String folderName,
+    bool syncOnBoot = true,
   }) async {
     final targetPath = p.normalize(p.join(storageLocation, folderName));
 
@@ -147,7 +148,7 @@ class RepositoryManager with ChangeNotifier {
     currentId = id;
     await _save();
 
-    await buildActiveRepository();
+    await buildActiveRepository(syncOnBoot: syncOnBoot);
     return id;
   }
 

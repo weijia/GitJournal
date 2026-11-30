@@ -39,7 +39,7 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
       - name: Run unit tests
-        run: flutter test test/repo_settings_file_test.dart
+        run: flutter test test/repo_settings_file_test.dart test/settings_backup_test.dart
 
   # REUSE-Licensing:
   #   runs-on: ubuntu-latest

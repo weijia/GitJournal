@@ -47,11 +47,11 @@ class RepoSettingsFile {
         k.contains('credential');
   }
 
-  static Map<String, dynamic> _snapshot(
+  /// Returns all settings of [id] as a plain map.
+  static Map<String, dynamic> snapshot(
     SharedPreferences pref,
     String id,
-  ) {
-    final prefix = '${id}_';
+  ) {    final prefix = '${id}_';
     final values = <String, dynamic>{};
     for (final key in pref.getKeys()) {
       if (!key.startsWith(prefix)) continue;
@@ -76,7 +76,7 @@ class RepoSettingsFile {
       'version': version,
       'app': 'GitJournal',
       'updatedAt': DateTime.now().toUtc().toIso8601String(),
-      'settings': _snapshot(pref, id),
+      'settings': snapshot(pref, id),
     };
     return const JsonEncoder.withIndent('  ').convert(data);
   }
