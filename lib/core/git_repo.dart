@@ -181,16 +181,37 @@ class GitNoteRepository {
     var branch = await repo.currentBranch();
 
     var branchConfig = repo.config.branch(branch);
-    if (branchConfig == null) {
-      var ex = Exception("Branch '$branch' not in config");
-      unawaited(logExceptionWarning(ex, StackTrace.current));
-      throw ex;
+    var remoteName = branchConfig?.remote;
+    var trackingBranch = branchConfig?.trackingBranch();
+
+    // Repos created by `git init`/other clients, or cloned without tracking
+    // config, have no `[branch "<name>"]` section. Recreate it from the
+    // configured remote instead of failing the sync with
+    // "Branch '<name>' not in config".
+    if (remoteName == null || remoteName.isEmpty || trackingBranch == null) {
+      var remotes = repo.config.remotes;
+      var remote = remoteName != null && remoteName.isNotEmpty
+          ? repo.config.remote(remoteName)
+          : (remotes.isNotEmpty ? remotes.first : null);
+      if (remote == null) {
+        var ex = Exception("No remote configured for branch '$branch'");
+        unawaited(logExceptionWarning(ex, StackTrace.current));
+        throw ex;
+      }
+
+      var mergeBranch = trackingBranch ?? branch;
+      branchConfig = await repo.setBranchUpstreamTo(
+        branch,
+        remote,
+        mergeBranch,
+      );
+      Log.i("Recreated upstream config for '$branch': $branchConfig");
     }
 
     try {
       // try to get the remoteBranch
       await repo.remoteBranch(
-        branchConfig.remote!,
+        branchConfig!.remote!,
         branchConfig.trackingBranch()!,
       );
     } catch (ex) {
