@@ -6,6 +6,9 @@ package io.gitjournal.gitjournal;
 
 import androidx.annotation.NonNull;
 
+import android.appwidget.AppWidgetManager;
+import android.content.ComponentName;
+import android.os.Build;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.WindowManager;
@@ -34,9 +37,33 @@ public class MainActivity extends FlutterActivity {
         channel = new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), CHANNEL_NAME);
         channel.setMethodCallHandler(
                     (call, result) -> {
-                        result.notImplemented();
+                        if ("requestPinRepoWidget".equals(call.method)) {
+                            requestPinRepoWidget(result);
+                        } else {
+                            result.notImplemented();
+                        }
                 }
         );
+    }
+
+    private void requestPinRepoWidget(@NonNull Result result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            result.success(false);
+            return;
+        }
+
+        try {
+            AppWidgetManager appWidgetManager = AppWidgetManager.getInstance(this);
+            if (appWidgetManager == null || !appWidgetManager.isRequestPinAppWidgetSupported()) {
+                result.success(false);
+                return;
+            }
+
+            ComponentName provider = new ComponentName(this, RepoWidgetProvider.class);
+            result.success(appWidgetManager.requestPinAppWidget(provider, null, null));
+        } catch (RuntimeException e) {
+            result.error("WIDGET_PIN_FAILED", "Failed to request home screen widget", e.toString());
+        }
     }
 
     @Override

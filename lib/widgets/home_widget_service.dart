@@ -6,6 +6,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:gitjournal/logger/logger.dart';
 import 'package:home_widget/home_widget.dart';
 import 'package:universal_io/io.dart';
@@ -18,6 +19,8 @@ import 'package:universal_io/io.dart';
 /// for the new widget, the Kotlin provider claims the pending data and
 /// stores it per-widget-ID.
 class HomeWidgetService {
+  static const MethodChannel _platform = MethodChannel('gitjournal.io/git');
+
   // ── Pending keys (written before pin, claimed by the new widget) ──
   static const String _keyPendingRepoId = 'pending_repo_id';
   static const String _keyPendingTitle = 'pending_title';
@@ -152,21 +155,12 @@ class HomeWidgetService {
         _repoSubtitleKey(repoId), 'Tap to open',
       );
 
-      // Check if pinning is supported (Android < API 26)
-      var supported = true;
-      try {
-        supported = await HomeWidget.isRequestPinWidgetSupported() ?? true;
-      } catch (_) {}
-      if (!supported) {
-        Log.w("requestPinWidget not supported on this device");
+      final accepted =
+          await _platform.invokeMethod<bool>('requestPinRepoWidget') ?? false;
+      if (!accepted) {
+        Log.w("requestPinWidget not supported or was rejected by the launcher");
         return false;
       }
-
-      // Request to pin – Android shows the pin dialog; on confirm,
-      // onUpdate fires and the new widget claims the pending data.
-      await HomeWidget.requestPinWidget(
-        qualifiedAndroidName: _qualifiedAndroidProviderName,
-      );
 
       Log.i("Requested pin widget for repo: $repoId");
       return true;
