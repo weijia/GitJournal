@@ -9,9 +9,11 @@ import 'dart:convert';
 import 'package:dart_git/dart_git.dart';
 import 'package:gitjournal/logger/logger.dart';
 import 'package:gitjournal/repository_manager.dart';
+import 'package:gitjournal/settings/git_config.dart';
 import 'package:gitjournal/settings/repo_settings_file.dart';
 import 'package:gitjournal/settings/storage_config.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// One repository inside a [SettingsBackup] document.
 class BackupRepository {
@@ -21,12 +23,17 @@ class BackupRepository {
   final String? remoteUrl;
   final Map<String, dynamic> settings;
 
+  /// SSH keys, passwords and git author info. Plain text – the backup file
+  /// must be treated as sensitive.
+  final Map<String, dynamic>? credentials;
+
   const BackupRepository({
     required this.name,
     required this.path,
     required this.storeInternally,
     required this.remoteUrl,
     required this.settings,
+    this.credentials,
   });
 }
 
@@ -51,10 +58,24 @@ class SettingsBackupDocument {
 
 /// Full backup of every repository and its settings.
 ///
-/// Credentials are never included. HTTPS remotes have their user info (which
-/// may contain a token) stripped before being written.
+/// Credentials (SSH keys, passwords and the git author) are included so the
+/// backup can be restored – and the repository cloned – on another device.
+/// The file is plain text, so it must be stored and shared securely. HTTPS
+/// remotes have their user info (which may contain a token) stripped from the
+/// URL before being written.
 class SettingsBackup {
   static const version = 2;
+
+  /// Preference keys (without the repo id prefix) that are treated as
+  /// credentials and round-tripped through [applyCredentials].
+  static const credentialKeys = {
+    'sshPublicKey',
+    'sshPrivateKey',
+    'sshPassword',
+    'sshKeyType',
+    'gitAuthor',
+    'gitAuthorEmail',
+  };
 
   static Future<String> encode(RepositoryManager repoManager) async {
     final repositories = <Map<String, dynamic>>[];
@@ -84,12 +105,15 @@ class SettingsBackup {
         }
       }
 
+      final credentials = _credentials(repoManager.pref, id);
+
       repositories.add({
         'name': storage.folderName,
         'path': path,
         'storeInternally': storage.storeInternally,
         'remoteUrl': remoteUrl,
         'settings': RepoSettingsFile.snapshot(repoManager.pref, id),
+        if (credentials.isNotEmpty) 'credentials': credentials,
       });
     }
 
@@ -136,6 +160,12 @@ class SettingsBackup {
           final path = raw['path'];
           if (path is! String || path.isEmpty) continue;
 
+          final rawCredentials = raw['credentials'];
+          Map<String, dynamic>? credentials;
+          if (rawCredentials is Map) {
+            credentials = Map<String, dynamic>.from(rawCredentials);
+          }
+
           repos.add(
             BackupRepository(
               name: raw['name'] as String? ?? p.basename(path),
@@ -143,6 +173,7 @@ class SettingsBackup {
               storeInternally: raw['storeInternally'] == true,
               remoteUrl: raw['remoteUrl'] as String?,
               settings: settings,
+              credentials: credentials,
             ),
           );
         }
@@ -164,6 +195,55 @@ class SettingsBackup {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Reads the credential-related preferences of [id] into a plain map.
+  static Map<String, dynamic> _credentials(SharedPreferences pref, String id) {
+    final gitConfig = GitConfig(id, pref);
+    gitConfig.load();
+
+    final creds = <String, dynamic>{};
+    void put(String key, String? value) {
+      if (value != null && value.isNotEmpty) creds[key] = value;
+    }
+
+    put('sshPublicKey', gitConfig.sshPublicKey);
+    put('sshPrivateKey', gitConfig.sshPrivateKey);
+    put('sshPassword', gitConfig.sshPassword);
+    put(
+      'sshKeyType',
+      SettingsSSHKey.fromEnum(gitConfig.sshKeyType).toInternalString(),
+    );
+    put('gitAuthor', gitConfig.gitAuthor);
+    put('gitAuthorEmail', gitConfig.gitAuthorEmail);
+    return creds;
+  }
+
+  /// Writes [credentials] into the preferences of [id].
+  ///
+  /// Only keys listed in [credentialKeys] are applied. When [overwrite] is
+  /// `false` only missing values are added. Returns `true` when at least one
+  /// value was applied.
+  static Future<bool> applyCredentials(
+    SharedPreferences pref,
+    String id,
+    Map<String, dynamic>? credentials, {
+    required bool overwrite,
+  }) async {
+    if (credentials == null) return false;
+
+    var applied = false;
+    for (final name in credentialKeys) {
+      final value = credentials[name];
+      if (value is! String || value.isEmpty) continue;
+
+      final key = '${id}_$name';
+      if (!overwrite && pref.containsKey(key)) continue;
+
+      await pref.setString(key, value);
+      applied = true;
+    }
+    return applied;
   }
 
   static String? _sanitizeRemoteUrl(String url) {

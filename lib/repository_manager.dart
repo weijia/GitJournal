@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+import 'package:dart_git/dart_git.dart';
 import 'package:flutter/material.dart';
+import 'package:git_setup/git_transfer_progress.dart';
 import 'package:gitjournal/logger/logger.dart';
 import 'package:gitjournal/repository.dart';
 import 'package:gitjournal/settings/settings.dart';
 import 'package:gitjournal/settings/storage_config.dart';
+import 'package:gitjournal/setup/clone_auto_select.dart' show cloneRemote;
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:universal_io/io.dart' as io;
@@ -150,6 +153,75 @@ class RepositoryManager with ChangeNotifier {
 
     await buildActiveRepository(syncOnBoot: syncOnBoot);
     return id;
+  }
+
+  /// Clones a repository from [remoteUrl] into a new local folder and
+  /// registers it. Used when importing a backup on a device where the original
+  /// repository folder is not present. The caller is responsible for switching
+  /// to (or loading) the returned id afterwards.
+  Future<String> cloneRepo({
+    required String folderName,
+    required String remoteUrl,
+    required String sshPublicKey,
+    required String sshPrivateKey,
+    required String sshPassword,
+    required String authorName,
+    required String authorEmail,
+    required void Function(GitTransferProgress) onProgress,
+  }) async {
+    int i = repoIds.length;
+    while (repoIds.contains(i.toString())) {
+      i++;
+    }
+    final id = i.toString();
+
+    final uniqueName = await _uniqueFolderName(folderName);
+    final storageConfig = StorageConfig(id, pref)
+      ..folderName = uniqueName
+      ..storeInternally = true
+      ..storageLocation = '';
+    await storageConfig.save();
+
+    final repoPath = p.normalize(
+      await storageConfig.buildRepoPath(gitBaseDir),
+    );
+    await io.Directory(repoPath).create(recursive: true);
+    if (!GitRepository.isValidRepo(repoPath)) {
+      GitRepository.init(repoPath, defaultBranch: DEFAULT_BRANCH);
+    }
+
+    await cloneRemote(
+      cloneUrl: remoteUrl,
+      remoteName: 'origin',
+      repoPath: repoPath,
+      sshPublicKey: sshPublicKey,
+      sshPrivateKey: sshPrivateKey,
+      sshPassword: sshPassword,
+      authorName: authorName,
+      authorEmail: authorEmail,
+      progressUpdate: onProgress,
+    );
+
+    repoIds.add(id);
+    await _save();
+    return id;
+  }
+
+  /// Returns [preferred] if no existing repository uses it as a folder name,
+  /// otherwise appends a numeric suffix until the name is free.
+  Future<String> _uniqueFolderName(String preferred) async {
+    final taken = <String>{};
+    for (final existingId in repoIds) {
+      taken.add(repoFolderName(existingId));
+    }
+
+    var candidate = preferred;
+    var n = 2;
+    while (taken.contains(candidate)) {
+      candidate = '$preferred-$n';
+      n++;
+    }
+    return candidate;
   }
 
   void _load() {

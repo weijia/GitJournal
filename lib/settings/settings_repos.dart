@@ -15,6 +15,7 @@ import 'package:gitjournal/l10n.dart';
 import 'package:gitjournal/logger/logger.dart';
 import 'package:gitjournal/repository_manager.dart';
 import 'package:gitjournal/screens/home_screen.dart';
+import 'package:gitjournal/setup/clone.dart';
 import 'package:gitjournal/settings/repo_settings_file.dart';
 import 'package:gitjournal/settings/settings_backup.dart';
 import 'package:gitjournal/widgets/home_widget_service.dart';
@@ -156,6 +157,31 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
   Future<void> _exportSettings() async {
     final repoManager = context.read<RepositoryManager>();
 
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Export backup'),
+        content: const Text(
+          'This backup includes your SSH keys and passwords in plain text. '
+          'Only save or share it somewhere secure.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(
+              MaterialLocalizations.of(context).cancelButtonLabel,
+            ),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Export'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    if (!mounted) return;
+
     try {
       final json = await SettingsBackup.encode(repoManager);
       final path = await FilePicker.platform.saveFile(
@@ -217,9 +243,11 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
         ? '${backup.legacySettings!.length} settings found.\n\n'
             'Merge only adds values that are missing. '
             'Overwrite replaces the values present in the file.'
-        : '${backup.repositories.length} repositories found.\n\n'
-            'Repositories whose folder still exists will be mounted. '
-            'Merge only adds missing settings, Overwrite replaces them.';
+        : '${backup.repositories.length} repositor${backup.repositories.length == 1 ? 'y' : 'ies'} found.\n\n'
+            'Repositories whose folder still exists will be mounted; others '
+            'will be cloned from their remote URL using the credentials in '
+            'the backup. Merge only adds missing settings, Overwrite replaces '
+            'them.';
 
     final overwrite = await showDialog<bool>(
       context: context,
@@ -250,12 +278,31 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
     final repoManager = context.read<RepositoryManager>();
     var applied = false;
     var restoredRepos = 0;
+    var clonedRepos = 0;
     var skippedRepos = 0;
+    var failedRepos = 0;
+    final failedNames = <String>[];
 
     final mountedPaths = <String, String>{};
     final current = repoManager.currentRepo;
     if (current != null && current.repoPath.isNotEmpty) {
       mountedPaths[p.normalize(current.repoPath)] = repoManager.currentId;
+    }
+
+    // Track which backup entry maps to which repo id so the active repository
+    // can be restored even after it was cloned to a new local path.
+    final resultIds = List<String?>.filled(backup.repositories.length, null);
+
+    final activePath = backup.activeRepositoryPath;
+    int? activeIndex;
+    if (activePath != null) {
+      final normActive = p.normalize(activePath);
+      for (var i = 0; i < backup.repositories.length; i++) {
+        if (p.normalize(backup.repositories[i].path) == normActive) {
+          activeIndex = i;
+          break;
+        }
+      }
     }
 
     if (backup.legacySettings != null) {
@@ -267,29 +314,54 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
       );
     }
 
-    for (final entry in backup.repositories) {
-      if (entry.path.isEmpty) {
-        skippedRepos++;
-        continue;
+    for (var i = 0; i < backup.repositories.length; i++) {
+      final entry = backup.repositories[i];
+      final path = entry.path.isEmpty ? '' : p.normalize(entry.path);
+      var id = path.isEmpty ? null : mountedPaths[path];
+
+      // 1. The folder already exists on this device → mount it.
+      if (id == null && path.isNotEmpty) {
+        final exists = await Directory(path).exists();
+        if (exists && GitRepository.isValidRepo(path)) {
+          id = await repoManager.openExistingRepo(
+            storageLocation: p.dirname(path),
+            folderName: p.basename(path),
+            syncOnBoot: false,
+          );
+          mountedPaths[path] = id;
+          restoredRepos++;
+        }
       }
 
-      final path = p.normalize(entry.path);
-      var id = mountedPaths[path];
+      // 2. No local folder → clone from the backup's remote URL using the
+      //    imported credentials.
       if (id == null) {
-        final exists = await Directory(path).exists();
-        if (!exists || !GitRepository.isValidRepo(path)) {
+        final remoteUrl = entry.remoteUrl;
+        if (remoteUrl == null || remoteUrl.isEmpty) {
           skippedRepos++;
           continue;
         }
 
-        id = await repoManager.openExistingRepo(
-          storageLocation: p.dirname(path),
-          folderName: p.basename(path),
-          syncOnBoot: false,
+        final creds = entry.credentials ?? const <String, dynamic>{};
+        final preferredName = entry.name.isNotEmpty
+            ? entry.name
+            : folderNameFromCloneUrl(remoteUrl);
+        final clonedId = await _cloneRepoWithProgress(
+          repoManager: repoManager,
+          folderName: preferredName,
+          remoteUrl: remoteUrl,
+          credentials: creds,
         );
-        mountedPaths[path] = id;
-        restoredRepos++;
+        if (clonedId == null) {
+          failedRepos++;
+          failedNames.add(entry.name.isNotEmpty ? entry.name : remoteUrl);
+          continue;
+        }
+        id = clonedId;
+        clonedRepos++;
       }
+
+      resultIds[i] = id;
 
       final entryApplied = await RepoSettingsFile.applySettings(
         repoManager.pref,
@@ -297,13 +369,17 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
         entry.settings,
         overwrite: overwrite,
       );
-      applied = applied || entryApplied;
+      final credApplied = await SettingsBackup.applyCredentials(
+        repoManager.pref,
+        id,
+        entry.credentials,
+        overwrite: overwrite,
+      );
+      applied = applied || entryApplied || credApplied;
     }
     if (!mounted) return;
 
-    final activePath = backup.activeRepositoryPath;
-    final activeId =
-        activePath == null ? null : mountedPaths[p.normalize(activePath)];
+    final activeId = activeIndex != null ? resultIds[activeIndex] : null;
     if (activeId != null && activeId != repoManager.currentId) {
       await repoManager.setCurrentRepo(activeId);
     } else {
@@ -311,18 +387,76 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
     }
     if (!mounted) return;
 
-    if (restoredRepos == 0) {
+    final totalRestored = restoredRepos + clonedRepos;
+    if (totalRestored == 0) {
       if (applied) {
         _showSnackBar('Settings imported');
+      } else if (failedRepos > 0) {
+        _showSnackBar('Failed to restore: ${failedNames.join(', ')}');
       } else if (skippedRepos > 0) {
-        _showSnackBar('No repository could be restored on this device');
+        _showSnackBar(
+          'No repository could be restored: folder not found and no remote '
+          'URL to clone from',
+        );
       } else {
         _showSnackBar('Nothing to import');
       }
     } else {
-      var message = 'Restored $restoredRepos repositories';
+      final parts = <String>[
+        if (restoredRepos > 0) 'restored $restoredRepos',
+        if (clonedRepos > 0) 'cloned $clonedRepos',
+      ];
+      final plural = totalRestored == 1 ? 'y' : 'ies';
+      var message = '${parts.join(', ')} repositor$plural';
       if (skippedRepos > 0) message += ', skipped $skippedRepos';
+      if (failedRepos > 0) message += ', failed $failedRepos';
       _showSnackBar(message);
+    }
+  }
+
+  Future<String?> _cloneRepoWithProgress({
+    required RepositoryManager repoManager,
+    required String folderName,
+    required String remoteUrl,
+    required Map<String, dynamic> credentials,
+  }) async {
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        content: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 24,
+              height: 24,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(width: 16),
+            Expanded(child: Text('Cloning $remoteUrl…')),
+          ],
+        ),
+      ),
+    );
+
+    try {
+      return await repoManager.cloneRepo(
+        folderName: folderName,
+        remoteUrl: remoteUrl,
+        sshPublicKey: credentials['sshPublicKey'] as String? ?? '',
+        sshPrivateKey: credentials['sshPrivateKey'] as String? ?? '',
+        sshPassword: credentials['sshPassword'] as String? ?? '',
+        authorName: credentials['gitAuthor'] as String? ?? 'GitJournal',
+        authorEmail:
+            credentials['gitAuthorEmail'] as String? ?? 'app@gitjournal.io',
+        onProgress: (_) {},
+      );
+    } catch (e, st) {
+      Log.e('Failed to clone repository during import',
+          ex: e, stacktrace: st);
+      return null;
+    } finally {
+      if (mounted) Navigator.of(context).pop();
     }
   }
 

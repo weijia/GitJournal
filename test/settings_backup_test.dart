@@ -6,6 +6,7 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gitjournal/settings/settings_backup.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('parse', () {
@@ -65,6 +66,118 @@ void main() {
           '{"app":"GitJournal","repositories":[{"settings":{}}]}',
         ),
         isNull,
+      );
+    });
+
+    test('parses credentials from a v2 backup', () {
+      final doc = SettingsBackup.parse('''
+{
+  "version": 2,
+  "app": "GitJournal",
+  "repositories": [
+    {
+      "name": "notes",
+      "path": "/storage/notes",
+      "remoteUrl": "git@github.com:user/repo.git",
+      "settings": {},
+      "credentials": {
+        "sshPrivateKey": "PRIVATE",
+        "sshPassword": "pwd",
+        "sshKeyType": "Ed25519"
+      }
+    }
+  ]
+}
+''');
+
+      expect(doc, isNotNull);
+      expect(doc!.repositories.single.credentials, {
+        'sshPrivateKey': 'PRIVATE',
+        'sshPassword': 'pwd',
+        'sshKeyType': 'Ed25519',
+      });
+    });
+
+    test('leaves credentials null when absent', () {
+      final doc = SettingsBackup.parse('''
+{
+  "version": 2,
+  "app": "GitJournal",
+  "repositories": [
+    {"name": "notes", "path": "/storage/notes", "settings": {}}
+  ]
+}
+''');
+
+      expect(doc, isNotNull);
+      expect(doc!.repositories.single.credentials, isNull);
+    });
+  });
+
+  group('applyCredentials', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+    });
+
+    test('writes credential prefs for the repo id and ignores unknown keys',
+        () async {
+      final pref = await SharedPreferences.getInstance();
+      final applied = await SettingsBackup.applyCredentials(
+        pref,
+        '3',
+        const {
+          'sshPublicKey': 'PUBLIC',
+          'sshPrivateKey': 'PRIVATE',
+          'sshPassword': 'hunter2',
+          'sshKeyType': 'Ed25519',
+          'gitAuthor': 'Ada',
+          'gitAuthorEmail': 'ada@example.com',
+          'ignored': 'nope',
+        },
+        overwrite: true,
+      );
+
+      expect(applied, isTrue);
+      expect(pref.getString('3_sshPublicKey'), 'PUBLIC');
+      expect(pref.getString('3_sshPrivateKey'), 'PRIVATE');
+      expect(pref.getString('3_sshPassword'), 'hunter2');
+      expect(pref.getString('3_sshKeyType'), 'Ed25519');
+      expect(pref.getString('3_gitAuthor'), 'Ada');
+      expect(pref.getString('3_gitAuthorEmail'), 'ada@example.com');
+      expect(pref.containsKey('3_ignored'), isFalse);
+    });
+
+    test('merge mode does not overwrite existing values', () async {
+      final pref = await SharedPreferences.getInstance();
+      await pref.setString('1_sshPrivateKey', 'EXISTING');
+
+      final applied = await SettingsBackup.applyCredentials(
+        pref,
+        '1',
+        const {'sshPrivateKey': 'NEW', 'sshPassword': 'pwd'},
+        overwrite: false,
+      );
+
+      expect(applied, isTrue);
+      expect(pref.getString('1_sshPrivateKey'), 'EXISTING');
+      expect(pref.getString('1_sshPassword'), 'pwd');
+    });
+
+    test('returns false when nothing is applied', () async {
+      final pref = await SharedPreferences.getInstance();
+
+      expect(
+        await SettingsBackup.applyCredentials(pref, '1', null, overwrite: true),
+        isFalse,
+      );
+      expect(
+        await SettingsBackup.applyCredentials(
+          pref,
+          '1',
+          const {'sshPrivateKey': ''},
+          overwrite: true,
+        ),
+        isFalse,
       );
     });
   });
