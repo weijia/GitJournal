@@ -63,10 +63,52 @@ void main() {
       );
       expect(
         SettingsBackup.parse(
-          '{"app":"GitJournal","repositories":[{"settings":{}}]}',
+          '{"app":"GitJournal","repositories":[{"path":"/a","settings":"x"}]}',
         ),
         isNull,
       );
+    });
+
+    test('parses a repository without a local path', () {
+      // Paths belong to the device the backup was exported on, so they may be
+      // empty when that device could not resolve them.
+      final doc = SettingsBackup.parse('''
+{
+  "version": 2,
+  "app": "GitJournal",
+  "repositories": [
+    {
+      "name": "notes",
+      "path": "",
+      "remoteUrl": "git@github.com:user/repo.git",
+      "settings": {}
+    }
+  ]
+}
+''');
+
+      expect(doc, isNotNull);
+      expect(doc!.repositories.single.path, isEmpty);
+      expect(doc.repositories.single.remoteUrl, 'git@github.com:user/repo.git');
+    });
+
+    test('parses a repository whose path is missing', () {
+      final doc = SettingsBackup.parse(
+        '{"app":"GitJournal","repositories":[{"name":"notes","settings":{}}]}',
+      );
+
+      expect(doc, isNotNull);
+      expect(doc!.repositories.single.path, isEmpty);
+      expect(doc.repositories.single.name, 'notes');
+    });
+
+    test('accepts a file that starts with a UTF-8 BOM', () {
+      final doc = SettingsBackup.parse(
+        '\uFEFF{"app":"GitJournal","settings":{"theme":"dark"}}',
+      );
+
+      expect(doc, isNotNull);
+      expect(doc!.legacySettings, {'theme': 'dark'});
     });
 
     test('parses credentials from a v2 backup', () {

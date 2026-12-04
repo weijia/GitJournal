@@ -146,7 +146,10 @@ class SettingsBackup {
   /// Parses a v2 backup or a legacy v1 settings export.
   static SettingsBackupDocument? parse(String json) {
     try {
-      final decoded = jsonDecode(json);
+      // Files that went through other tools often start with a UTF-8 BOM,
+      // which makes jsonDecode reject otherwise valid JSON.
+      final text = json.startsWith('\uFEFF') ? json.substring(1) : json;
+      final decoded = jsonDecode(text);
       if (decoded is! Map<String, dynamic>) return null;
       if (decoded['app'] != null && decoded['app'] != 'GitJournal') return null;
 
@@ -157,8 +160,14 @@ class SettingsBackup {
           if (raw is! Map<String, dynamic>) continue;
           final settings = raw['settings'];
           if (settings is! Map<String, dynamic>) continue;
-          final path = raw['path'];
-          if (path is! String || path.isEmpty) continue;
+
+          // The path points at the device the backup was exported on. It is
+          // allowed to be empty (path resolution failed while exporting) or
+          // to point at a folder that does not exist here - such repositories
+          // are cloned from their remote URL on import.
+          final rawPath = raw['path'];
+          if (rawPath != null && rawPath is! String) continue;
+          final path = rawPath as String? ?? '';
 
           final rawCredentials = raw['credentials'];
           Map<String, dynamic>? credentials;
@@ -168,7 +177,8 @@ class SettingsBackup {
 
           repos.add(
             BackupRepository(
-              name: raw['name'] as String? ?? p.basename(path),
+              name: raw['name'] as String? ??
+                  (path.isEmpty ? '' : p.basename(path)),
               path: path,
               storeInternally: raw['storeInternally'] == true,
               remoteUrl: raw['remoteUrl'] as String?,
