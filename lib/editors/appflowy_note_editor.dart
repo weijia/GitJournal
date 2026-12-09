@@ -13,6 +13,175 @@ import 'package:gitjournal/editors/common.dart' as gj;
 import 'package:gitjournal/editors/utils/disposable_change_notifier.dart';
 import 'package:appflowy_editor/appflowy_editor.dart';
 
+// --- Markdown serialization: force space indentation ------------------------
+//
+// AppFlowy's [DocumentMarkdownEncoder] hard-codes a leading TAB (`'\t'`) for
+// every nested block (see `convertNodes(..., withIndent: true)`). That makes
+// the WYSIWYG editor rewrite a note's indentation (spaces -> tabs) as soon as
+// a single character is edited. The parsers below override the five block
+// types that emit nested indentation and prefix their children with spaces
+// instead, using [_kMarkdownIndentWidth] spaces per level. Code-block content
+// is left untouched because the prefix is only applied to the outer child
+// output, never to the delta text inside a block.
+
+/// Number of spaces used for one level of nested indentation.
+const int _kMarkdownIndentWidth = 2;
+
+/// Prepends [width] spaces to every non-empty line of [text].
+///
+/// Mirrors [DocumentMarkdownEncoder.convertNodes] with `withIndent: true`, but
+/// uses spaces instead of a tab. Returns `null` when [text] is `null` so that
+/// callers can keep distinguishing "no encoder" from "encoder present but no
+/// children" (the default parsers rely on that distinction for empty blocks).
+/// Empty lines are left blank so paragraph spacing inside nested blocks is
+/// preserved.
+String? _indentWithSpaces(String? text, int width) {
+  if (text == null) return null;
+  if (text.isEmpty) return '';
+  final prefix = ' ' * width;
+  return text
+      .split('\n')
+      .map((line) => line.isEmpty ? line : '$prefix$line')
+      .join('\n');
+}
+
+/// Custom parsers that override AppFlowy's defaults to emit space indentation.
+///
+/// `documentToMarkdown` places `customParsers` *before* its built-in parsers
+/// and selects the first match by id, so these replace the tab-indenting
+/// defaults while every other block type (code, heading, image, table,
+/// divider) keeps the stock behavior.
+const List<NodeParser> _kSpaceIndentParsers = [
+  _SpaceBulletedListNodeParser(),
+  _SpaceNumberedListNodeParser(),
+  _SpaceTodoListNodeParser(),
+  _SpaceParagraphNodeParser(),
+  _SpaceQuoteNodeParser(),
+];
+
+/// Encodes [document] to Markdown using space indentation for nested blocks.
+///
+/// Used both when loading (to compute the baseline for the "unchanged" check)
+/// and when saving, so the two always agree and an untouched note is never
+/// rewritten just because the encoding style changed.
+String _encodeDocument(Document document) =>
+    documentToMarkdown(document, customParsers: _kSpaceIndentParsers);
+
+class _SpaceBulletedListNodeParser extends NodeParser {
+  const _SpaceBulletedListNodeParser();
+
+  @override
+  String get id => BulletedListBlockKeys.type;
+
+  @override
+  String transform(Node node, DocumentMarkdownEncoder? encoder) {
+    final delta = node.delta ?? Delta()..insert('');
+    final children = _indentWithSpaces(
+      encoder?.convertNodes(node.children),
+      _kMarkdownIndentWidth,
+    );
+    var markdown = '* ${DeltaMarkdownEncoder().convert(delta)}\n';
+    if (children != null && children.isNotEmpty) {
+      markdown += children;
+    }
+    return markdown;
+  }
+}
+
+class _SpaceNumberedListNodeParser extends NodeParser {
+  const _SpaceNumberedListNodeParser();
+
+  @override
+  String get id => NumberedListBlockKeys.type;
+
+  @override
+  String transform(Node node, DocumentMarkdownEncoder? encoder) {
+    final delta = node.delta ?? Delta()..insert('');
+    final number = node.attributes[NumberedListBlockKeys.number] ?? '1';
+    final children = _indentWithSpaces(
+      encoder?.convertNodes(node.children),
+      _kMarkdownIndentWidth,
+    );
+    var markdown = '$number. ${DeltaMarkdownEncoder().convert(delta)}\n';
+    if (children != null && children.isNotEmpty) {
+      markdown += children;
+    }
+    return markdown;
+  }
+}
+
+class _SpaceTodoListNodeParser extends NodeParser {
+  const _SpaceTodoListNodeParser();
+
+  @override
+  String get id => TodoListBlockKeys.type;
+
+  @override
+  String transform(Node node, DocumentMarkdownEncoder? encoder) {
+    final delta = node.delta ?? Delta()..insert('');
+    final checked =
+        node.attributes[TodoListBlockKeys.checked] == true ? '- [x]' : '- [ ]';
+    final children = _indentWithSpaces(
+      encoder?.convertNodes(node.children),
+      _kMarkdownIndentWidth,
+    );
+    var markdown = '$checked ${DeltaMarkdownEncoder().convert(delta)}\n';
+    if (children != null && children.isNotEmpty) {
+      markdown += children;
+    }
+    return markdown;
+  }
+}
+
+class _SpaceParagraphNodeParser extends NodeParser {
+  const _SpaceParagraphNodeParser();
+
+  @override
+  String get id => ParagraphBlockKeys.type;
+
+  @override
+  String transform(Node node, DocumentMarkdownEncoder? encoder) {
+    final delta = node.delta ?? Delta()..insert('');
+    final children = _indentWithSpaces(
+      encoder?.convertNodes(node.children),
+      _kMarkdownIndentWidth,
+    );
+    var markdown = DeltaMarkdownEncoder().convert(delta);
+    if (markdown.isEmpty && children == null) {
+      return '';
+    } else if (node
+            .findParent((element) => element.type == TableBlockKeys.type) ==
+        null) {
+      markdown += '\n';
+    }
+    if (children != null && children.isNotEmpty) {
+      markdown += children;
+    }
+    return markdown;
+  }
+}
+
+class _SpaceQuoteNodeParser extends NodeParser {
+  const _SpaceQuoteNodeParser();
+
+  @override
+  String get id => QuoteBlockKeys.type;
+
+  @override
+  String transform(Node node, DocumentMarkdownEncoder? encoder) {
+    final delta = node.delta ?? Delta()..insert('');
+    final children = _indentWithSpaces(
+      encoder?.convertNodes(node.children),
+      _kMarkdownIndentWidth,
+    );
+    var markdown = '> ${DeltaMarkdownEncoder().convert(delta)}\n';
+    if (children != null && children.isNotEmpty) {
+      markdown += children;
+    }
+    return markdown;
+  }
+}
+
 /// A standalone WYSIWYG Markdown Editor using AppFlowy Editor
 class AppFlowyNoteEditor extends StatefulWidget implements gj.Editor {
   final Note note;
@@ -72,7 +241,7 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
 
     final document = markdownToDocument(note.body);
     _editorState = EditorState(document: document);
-    _initialEditorContent = documentToMarkdown(_editorState.document);
+    _initialEditorContent = _encodeDocument(_editorState.document);
 
     _subscribeToEditor();
   }
@@ -179,7 +348,7 @@ class AppFlowyNoteEditorState extends State<AppFlowyNoteEditor>
 
   @override
   Note getNote() {
-    final currentContent = documentToMarkdown(_editorState.document);
+    final currentContent = _encodeDocument(_editorState.document);
     
     // 比较当前内容和初始内容，判断是否真正修改过
     // 这样可以处理编辑后又撤销的情况
