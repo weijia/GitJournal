@@ -218,6 +218,15 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
     if (!mounted) return;
 
     final picked = result.files.single;
+    Log.i(
+      'Import backup: selected file',
+      props: {
+        'name': picked.name,
+        'size': picked.size,
+        'hasBytes': picked.bytes != null,
+        'hasPath': picked.path != null,
+      },
+    );
     String? json;
     try {
       if (picked.bytes != null) {
@@ -230,14 +239,24 @@ class _SettingsReposScreenState extends State<SettingsReposScreen> {
       if (mounted) _showSnackBar('Failed to read the selected file');
       return;
     }
-    if (json == null) return;
+    if (json == null) {
+      Log.w('Import backup: picker returned neither bytes nor a file path');
+      if (mounted) _showSnackBar('Failed to read the selected file');
+      return;
+    }
+    Log.i('Import backup: read ${json.length} characters');
     if (!mounted) return;
 
     final backup = SettingsBackup.parse(json);
     if (backup == null) {
+      Log.w('Import backup: selected file was rejected by the parser');
       _showSnackBar('The selected file is not a GitJournal settings export');
       return;
     }
+    Log.i(
+      'Import backup: parsed ${backup.repositories.length} repositories '
+      '(legacy: ${backup.isLegacy})',
+    );
 
     final dialogText = backup.isLegacy
         ? '${backup.legacySettings!.length} settings found.\n\n'

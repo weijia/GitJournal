@@ -150,23 +150,50 @@ class SettingsBackup {
       // which makes jsonDecode reject otherwise valid JSON.
       final text = json.startsWith('\uFEFF') ? json.substring(1) : json;
       final decoded = jsonDecode(text);
-      if (decoded is! Map<String, dynamic>) return null;
-      if (decoded['app'] != null && decoded['app'] != 'GitJournal') return null;
+      if (decoded is! Map<String, dynamic>) {
+        Log.w(
+          'Settings backup rejected: top-level JSON is ${decoded.runtimeType}',
+        );
+        return null;
+      }
+      if (decoded['app'] != null && decoded['app'] != 'GitJournal') {
+        Log.w(
+          'Settings backup rejected: unexpected app marker',
+          props: {'app': decoded['app']?.toString()},
+        );
+        return null;
+      }
 
       final rawRepos = decoded['repositories'];
       if (rawRepos is List) {
         final repos = <BackupRepository>[];
-        for (final raw in rawRepos) {
-          if (raw is! Map<String, dynamic>) continue;
+        for (var i = 0; i < rawRepos.length; i++) {
+          final raw = rawRepos[i];
+          if (raw is! Map<String, dynamic>) {
+            Log.w(
+              'Settings backup rejected: repository $i is ${raw.runtimeType}',
+            );
+            continue;
+          }
           final settings = raw['settings'];
-          if (settings is! Map<String, dynamic>) continue;
+          if (settings is! Map<String, dynamic>) {
+            Log.w(
+              'Settings backup rejected: repository $i settings is ${settings.runtimeType}',
+            );
+            continue;
+          }
 
           // The path points at the device the backup was exported on. It is
           // allowed to be empty (path resolution failed while exporting) or
           // to point at a folder that does not exist here - such repositories
           // are cloned from their remote URL on import.
           final rawPath = raw['path'];
-          if (rawPath != null && rawPath is! String) continue;
+          if (rawPath != null && rawPath is! String) {
+            Log.w(
+              'Settings backup rejected: repository $i path is ${rawPath.runtimeType}',
+            );
+            continue;
+          }
           final path = rawPath as String? ?? '';
 
           final rawCredentials = raw['credentials'];
@@ -187,7 +214,13 @@ class SettingsBackup {
             ),
           );
         }
-        if (repos.isEmpty) return null;
+        if (repos.isEmpty) {
+          Log.w(
+            'Settings backup rejected: no valid repositories',
+            props: {'entries': rawRepos.length},
+          );
+          return null;
+        }
         return SettingsBackupDocument(
           repositories: repos,
           activeRepositoryPath: decoded['activeRepositoryPath'] as String?,
@@ -201,8 +234,19 @@ class SettingsBackup {
           legacySettings: settings,
         );
       }
+      Log.w(
+        'Settings backup rejected: no repositories list or legacy settings object',
+        props: {
+          'topLevelKeys': decoded.keys.toList(),
+          'repositoriesType': rawRepos.runtimeType.toString(),
+          'settingsType': settings.runtimeType.toString(),
+        },
+      );
       return null;
-    } catch (_) {
+    } catch (e) {
+      // Do not log the exception message: JSON format errors can include a
+      // snippet of the file, which may contain credentials.
+      Log.w('Settings backup rejected: parser threw ${e.runtimeType}');
       return null;
     }
   }
